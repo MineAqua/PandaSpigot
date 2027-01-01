@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: J4im3x0 <36940599+J4im3x0@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 02:03:58 -0300
+Subject: [PATCH] Fix PlayerChunkMap resend leak and reuse ChunkSection
+ snapshot buffers
+
+
+diff --git a/src/main/java/net/minecraft/server/ChunkSection.java b/src/main/java/net/minecraft/server/ChunkSection.java
+index 2c1d80c36535c93350b6541c2ad4bc2fe55fa2d1..6d4b2a79f2f484637dfd5d3899365205949daa2e 100644
+--- a/src/main/java/net/minecraft/server/ChunkSection.java
++++ b/src/main/java/net/minecraft/server/ChunkSection.java
+@@ -167,12 +167,31 @@ public class ChunkSection {
+         );
+     }
+ 
++    private static NibbleArray copyOrClone(NibbleArray source, NibbleArray target) {
++        if (source == null) {
++            return null;
++        }
++        byte[] srcBytes = source.a();
++        if (target != null && target.a().length == srcBytes.length) {
++            System.arraycopy(srcBytes, 0, target.a(), 0, srcBytes.length);
++            return target;
++        }
++        return source.clone();
++    }
++
+     public void restoreSnapshot(ChunkSectionSnapshot snapshot) {
+         nonEmptyBlockCount = snapshot.getNonEmptyBlockCount();
+         tickingBlockCount = snapshot.getTickingBlockCount();
+-        blockIds = clone(snapshot.getBlockIds());
+-        emittedLight = clone(snapshot.getEmittedLight());
+-        skyLight = clone(snapshot.getSkyLight());
++        char[] srcBlocks = snapshot.getBlockIds();
++        if (srcBlocks == null) {
++            blockIds = null;
++        } else if (blockIds != null && blockIds.length == srcBlocks.length) {
++            System.arraycopy(srcBlocks, 0, blockIds, 0, srcBlocks.length);
++        } else {
++            blockIds = srcBlocks.clone();
++        }
++        emittedLight = copyOrClone(snapshot.getEmittedLight(), emittedLight);
++        skyLight = copyOrClone(snapshot.getSkyLight(), skyLight);
+         isDirty = true;
+     }
+     // MASpigot end
+diff --git a/src/main/java/net/minecraft/server/PlayerChunkMap.java b/src/main/java/net/minecraft/server/PlayerChunkMap.java
+index 6054bb5d641426ef3776bf7bd88c7d4e4cee8f38..c861ea51942e217216487d2822828c0bfcb90150 100644
+--- a/src/main/java/net/minecraft/server/PlayerChunkMap.java
++++ b/src/main/java/net/minecraft/server/PlayerChunkMap.java
+@@ -673,7 +673,7 @@ public class PlayerChunkMap {
+ 
+     // MASpigot start - method to resend chunk by given coordinates
+     public void resend(int x, int z) {
+-        PlayerChunk chunk = this.a(x, z, true);
++        PlayerChunk chunk = this.a(x, z, false);
+         if (chunk != null) {
+             chunk.resend();
+         }
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftChunk.java b/src/main/java/org/bukkit/craftbukkit/CraftChunk.java
+index e9a49b7067a85c18508eb06f69a9109a0fbb5d02..312ad51fcfc833f1fd52b82a610784a2ee92948f 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftChunk.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftChunk.java
+@@ -373,8 +373,12 @@ public class CraftChunk implements Chunk {
+             if (snap.getSections()[i] == null) {
+                 handle.getSections()[i] = null;
+             } else {
+-                handle.getSections()[i] = new ChunkSection(i << 4, !worldServer.worldProvider.o());
+-                handle.getSections()[i].restoreSnapshot(snap.getSections()[i]);
++                ChunkSection section = handle.getSections()[i];
++                if (section == null) {
++                    section = new ChunkSection(i << 4, !worldServer.worldProvider.o());
++                    handle.getSections()[i] = section;
++                }
++                section.restoreSnapshot(snap.getSections()[i]);
+             }
+         }
+ 

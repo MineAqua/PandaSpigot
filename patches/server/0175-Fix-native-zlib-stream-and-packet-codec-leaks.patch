@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: J4im3x0 <36940599+J4im3x0@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 02:03:58 -0300
+Subject: [PATCH] Fix native zlib stream and packet codec leaks
+
+
+diff --git a/src/main/java/net/minecraft/server/ChunkRegionLoader.java b/src/main/java/net/minecraft/server/ChunkRegionLoader.java
+index 2ce80c31d90b6a8e71a2ef05cc79bfb1ffb943e7..9616297eded26d42f5ea376e657c4cadf71a189c 100644
+--- a/src/main/java/net/minecraft/server/ChunkRegionLoader.java
++++ b/src/main/java/net/minecraft/server/ChunkRegionLoader.java
+@@ -62,13 +62,13 @@ public class ChunkRegionLoader implements IChunkLoader, IAsyncChunkSaver {
+         NBTTagCompound nbttagcompound = (NBTTagCompound) this.b.get(chunkcoordintpair);
+ 
+         if (nbttagcompound == null) {
+-            DataInputStream datainputstream = RegionFileCache.c(this.d, i, j);
++            try (DataInputStream datainputstream = RegionFileCache.c(this.d, i, j)) {
++                if (datainputstream == null) {
++                    return null;
++                }
+ 
+-            if (datainputstream == null) {
+-                return null;
++                nbttagcompound = NBTCompressedStreamTools.a(datainputstream);
+             }
+-
+-            nbttagcompound = NBTCompressedStreamTools.a(datainputstream);
+         }
+ 
+         return this.a(world, i, j, nbttagcompound);
+diff --git a/src/main/java/net/minecraft/server/PacketCompressor.java b/src/main/java/net/minecraft/server/PacketCompressor.java
+index 8107890ffbc205f5ce7e22c04d62fb8b16d087c2..7248c4e80d414073ea72cd778a5563462b2c0ba6 100644
+--- a/src/main/java/net/minecraft/server/PacketCompressor.java
++++ b/src/main/java/net/minecraft/server/PacketCompressor.java
+@@ -46,6 +46,12 @@ public class PacketCompressor extends MessageToByteEncoder<ByteBuf> {
+         this.c = i;
+     }
+ 
++    @Override
++    public void handlerRemoved(ChannelHandlerContext ctx) throws Exception {
++        this.b.end();
++        super.handlerRemoved(ctx);
++    }
++
+     protected void encode(ChannelHandlerContext channelhandlercontext, ByteBuf object, ByteBuf bytebuf) throws Exception {
+         this.a(channelhandlercontext, object, bytebuf);
+     }
+diff --git a/src/main/java/net/minecraft/server/PacketDecompressor.java b/src/main/java/net/minecraft/server/PacketDecompressor.java
+index 300d46475a682fbeb4db3e21e64f3c18e21a14c7..74463a4e717b4990190d8cbb7745b40b81ea931f 100644
+--- a/src/main/java/net/minecraft/server/PacketDecompressor.java
++++ b/src/main/java/net/minecraft/server/PacketDecompressor.java
+@@ -51,4 +51,10 @@ public class PacketDecompressor extends ByteToMessageDecoder {
+     public void a(int i) {
+         this.b = i;
+     }
++
++    @Override
++    protected void handlerRemoved0(ChannelHandlerContext ctx) throws Exception {
++        this.a.end();
++        super.handlerRemoved0(ctx);
++    }
+ }

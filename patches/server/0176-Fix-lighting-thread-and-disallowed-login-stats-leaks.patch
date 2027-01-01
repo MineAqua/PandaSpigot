@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: J4im3x0 <36940599+J4im3x0@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 02:03:58 -0300
+Subject: [PATCH] Fix lighting thread and disallowed login stats leaks
+
+
+diff --git a/src/main/java/net/minecraft/server/Chunk.java b/src/main/java/net/minecraft/server/Chunk.java
+index 3c09649da997570d5e5df494421bd82f17ac47a4..1c8c89081c12665cd9df8fd8ab4c9b933d594ca8 100644
+--- a/src/main/java/net/minecraft/server/Chunk.java
++++ b/src/main/java/net/minecraft/server/Chunk.java
+@@ -1189,7 +1189,7 @@ public class Chunk {
+             return;
+         }
+ 
+-        world.lightingExecutor.submit(new Runnable() {
++        world.getLightingExecutor().submit(new Runnable() {
+             @Override
+             public void run() {
+                 Chunk.this.h(isClientSide);
+diff --git a/src/main/java/net/minecraft/server/PlayerList.java b/src/main/java/net/minecraft/server/PlayerList.java
+index 6b0d4f24639bc78f300d2c3fa6cf1acce86ead59..c0846ae79ed91b68f64ea1f6115de55068dc4742 100644
+--- a/src/main/java/net/minecraft/server/PlayerList.java
++++ b/src/main/java/net/minecraft/server/PlayerList.java
+@@ -494,6 +494,9 @@ public abstract class PlayerList {
+ 
+         cserver.getPluginManager().callEvent(event);
+         if (event.getResult() != PlayerLoginEvent.Result.ALLOWED) {
++            if (!this.j.containsKey(entity.getUniqueID())) {
++                this.o.remove(entity.getUniqueID());
++            }
+             loginlistener.disconnect(com.hpfxd.pandaspigot.adventure.PandaAdventure.asVanilla(event.kickMessage())); // PandaSpigot - Adventure
+             return null;
+         }
+diff --git a/src/main/java/net/minecraft/server/World.java b/src/main/java/net/minecraft/server/World.java
+index 88ae1f38d5b5d641ed54fd4611bbc69418f38ba3..b66cc1bacc665482cbd297138260b6a8f9df3883 100644
+--- a/src/main/java/net/minecraft/server/World.java
++++ b/src/main/java/net/minecraft/server/World.java
+@@ -142,9 +142,36 @@ public abstract class World implements IBlockAccess {
+     */
+     // PandaSpigot end
+     private int tileTickPosition;
+-    public ExecutorService lightingExecutor = Executors.newSingleThreadExecutor(new ThreadFactoryBuilder().setNameFormat("PaperSpigot - Lighting Thread").build()); // PaperSpigot - Asynchronous lighting updates
++    public volatile ExecutorService lightingExecutor; // PaperSpigot - Asynchronous lighting updates (lazy)
+     public final Map<Explosion.CacheKey, Float> explosionDensityCache = new HashMap<Explosion.CacheKey, Float>(); // PaperSpigot - Optimize explosions
+ 
++    public ExecutorService getLightingExecutor() {
++        ExecutorService executor = this.lightingExecutor;
++        if (executor == null) {
++            synchronized (this) {
++                executor = this.lightingExecutor;
++                if (executor == null) {
++                    String suffix = this.worldData != null ? " - " + this.worldData.getName() : "";
++                    executor = Executors.newSingleThreadExecutor(
++                            new ThreadFactoryBuilder()
++                                    .setNameFormat("PaperSpigot - Lighting Thread" + suffix)
++                                    .setDaemon(true)
++                                    .build());
++                    this.lightingExecutor = executor;
++                }
++            }
++        }
++        return executor;
++    }
++
++    public synchronized void shutdownLightingExecutor() {
++        ExecutorService executor = this.lightingExecutor;
++        if (executor != null) {
++            this.lightingExecutor = null;
++            executor.shutdown();
++        }
++    }
++
+     public static long chunkToKey(int x, int z)
+     {
+         long k = ( ( ( (long) x ) & 0xFFFF0000L ) << 16 ) | ( ( ( (long) x ) & 0x0000FFFFL ) << 0 );
+@@ -2720,7 +2747,7 @@ public abstract class World implements IBlockAccess {
+             return this.c(enumskyblock, position, chunk, neighbors);
+         }
+ 
+-        lightingExecutor.submit(new Runnable() {
++        this.getLightingExecutor().submit(new Runnable() {
+             @Override
+             public void run() {
+                 World.this.c(enumskyblock, position, chunk, neighbors);
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index b39ee2f888530b8fcd6b0852f9b87a33aa97921b..ce9941f5dafe50d5906718f47caded50bf0ab028 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -1054,6 +1054,7 @@ public final class CraftServer implements Server {
+ 
+         worlds.remove(world.getName().toLowerCase());
+         console.worlds.remove(console.worlds.indexOf(handle));
++        handle.shutdownLightingExecutor();
+ 
+         // PandaSpigot start - KigPaper: don't retain an unloaded world through its last crafting view
+         CraftingManager craftingManager = CraftingManager.getInstance();
+diff --git a/src/test/java/net/minecraft/server/MemoryLeakFixesTest.java b/src/test/java/net/minecraft/server/MemoryLeakFixesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2133e0a788ab6f0c015e0d5c6c1e9653a837b807
+--- /dev/null
++++ b/src/test/java/net/minecraft/server/MemoryLeakFixesTest.java
+@@ -0,0 +1,96 @@
++package net.minecraft.server;
++
++import io.netty.channel.embedded.EmbeddedChannel;
++import org.bukkit.support.AbstractTestingBase;
++import org.junit.Test;
++import sun.misc.Unsafe;
++import us.mineaqua.spigot.server.chunk.ChunkSectionSnapshot;
++
++import java.lang.reflect.Field;
++import java.util.Arrays;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.zip.Deflater;
++import java.util.zip.Inflater;
++
++import static org.junit.Assert.*;
++
++public class MemoryLeakFixesTest extends AbstractTestingBase {
++
++    @Test
++    public void chunkSectionRestoreSnapshotReusesBuffersWithoutAliasing() {
++        ChunkSection source = new ChunkSection(64, true);
++        source.getIdArray()[17] = 16;
++        Arrays.fill(source.getEmittedLightArray().a(), (byte) 0x33);
++        Arrays.fill(source.getSkyLightArray().a(), (byte) 0xEE);
++        source.recalcBlockCounts();
++        ChunkSectionSnapshot snapshot = source.createSnapshot();
++
++        ChunkSection target = new ChunkSection(64, true);
++        char[] originalBlockIds = target.getIdArray();
++        NibbleArray originalEmitted = target.getEmittedLightArray();
++        NibbleArray originalSky = target.getSkyLightArray();
++
++        target.restoreSnapshot(snapshot);
++
++        assertSame("blockIds array should be reused in place", originalBlockIds, target.getIdArray());
++        assertSame("emittedLight NibbleArray should be reused in place", originalEmitted, target.getEmittedLightArray());
++        assertSame("skyLight NibbleArray should be reused in place", originalSky, target.getSkyLightArray());
++        assertEquals(16, target.getIdArray()[17]);
++        assertEquals((byte) 0x33, target.getEmittedLightArray().a()[0]);
++        assertEquals((byte) 0xEE, target.getSkyLightArray().a()[0]);
++
++        // Mutating target after restore must not alias snapshot arrays.
++        target.getIdArray()[17] = 32;
++        assertEquals(16, snapshot.getBlockIds()[17]);
++    }
++
++    @Test
++    public void packetCompressorAndDecompressorReleaseNativeZlibOnPipelineRemoval() throws Exception {
++        PacketCompressor compressor = new PacketCompressor(256);
++        PacketDecompressor decompressor = new PacketDecompressor(256);
++        EmbeddedChannel channel = new EmbeddedChannel(decompressor, compressor);
++        channel.close().syncUninterruptibly();
++
++        Field deflaterField = PacketCompressor.class.getDeclaredField("b");
++        deflaterField.setAccessible(true);
++        Deflater deflater = (Deflater) deflaterField.get(compressor);
++        try {
++            deflater.deflate(new byte[16]);
++            fail("Expected Deflater to be ended after pipeline removal");
++        } catch (NullPointerException expected) {
++            // Deflater.ensureOpen() throws NPE once end() has freed native z_stream.
++        }
++
++        Field inflaterField = PacketDecompressor.class.getDeclaredField("a");
++        inflaterField.setAccessible(true);
++        Inflater inflater = (Inflater) inflaterField.get(decompressor);
++        try {
++            inflater.inflate(new byte[16]);
++            fail("Expected Inflater to be ended after pipeline removal");
++        } catch (NullPointerException expected) {
++            // Inflater.ensureOpen() throws NPE once end() has freed native z_stream.
++        }
++    }
++
++    @Test
++    public void worldLightingExecutorIsLazyDaemonAndShutsDownCleanly() throws Exception {
++        Field field = Unsafe.class.getDeclaredField("theUnsafe");
++        field.setAccessible(true);
++        World world = (World) ((Unsafe) field.get(null)).allocateInstance(WorldServer.class);
++
++        assertNull("lightingExecutor should stay null until requested", world.lightingExecutor);
++
++        ExecutorService exec = world.getLightingExecutor();
++        assertNotNull(exec);
++        assertSame(exec, world.lightingExecutor);
++
++        AtomicBoolean isDaemon = new AtomicBoolean(false);
++        exec.submit(() -> isDaemon.set(Thread.currentThread().isDaemon())).get();
++        assertTrue("lighting thread must be a daemon thread", isDaemon.get());
++
++        world.shutdownLightingExecutor();
++        assertNull(world.lightingExecutor);
++        assertTrue(exec.isShutdown());
++    }
++}

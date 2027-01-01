@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: J4im3x0 <36940599+J4im3x0@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 02:03:58 -0300
+Subject: [PATCH] Allow chunk unloading when chunk saving is disabled
+
+
+diff --git a/src/main/java/net/minecraft/server/ChunkProviderServer.java b/src/main/java/net/minecraft/server/ChunkProviderServer.java
+index 763a6e96ab649adb0af0f642a285398da6345d7a..26fb9384b4547bbb9e84b4f13b27a658db844894 100644
+--- a/src/main/java/net/minecraft/server/ChunkProviderServer.java
++++ b/src/main/java/net/minecraft/server/ChunkProviderServer.java
+@@ -371,7 +371,9 @@ public class ChunkProviderServer implements IChunkProvider {
+     }
+ 
+     public boolean unloadChunks() {
+-        if (!this.world.savingDisabled) {
++        boolean disableChunkSaving = this.world.pandaSpigotConfig != null && this.world.pandaSpigotConfig.disableChunkSaving;
++        boolean saveOnUnload = !this.world.savingDisabled && !disableChunkSaving;
++        if (!this.world.savingDisabled || disableChunkSaving) {
+             // CraftBukkit start
+             Server server = this.world.getServer();
+             for (int i = 0; i < 100 && !this.unloadQueue.isEmpty(); ++i) {
+@@ -386,8 +388,10 @@ public class ChunkProviderServer implements IChunkProvider {
+                     // PandaSpigot start - Remove duplicate null check for chunk in unloadChunks method
+                     // if (chunk != null) {
+                         chunk.removeEntities();
+-                        this.saveChunk(chunk);
+-                        this.saveChunkNOP(chunk);
++                        if (saveOnUnload) {
++                            this.saveChunk(chunk);
++                            this.saveChunkNOP(chunk);
++                        }
+                         this.chunks.remove(chunkcoordinates); // CraftBukkit
+                     // }
+                     // PandaSpigot end
+@@ -412,7 +416,7 @@ public class ChunkProviderServer implements IChunkProvider {
+             }
+             // CraftBukkit end
+ 
+-            if (this.chunkLoader != null) {
++            if (saveOnUnload && this.chunkLoader != null) {
+                 this.chunkLoader.a();
+             }
+         }
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index 87ef6a135f4ebaa52f90b8cc8abcf5032280920c..5014bbb41ad24e8d1aa5bdb58d2860279a4bd9fa 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -208,7 +208,9 @@ public class CraftWorld implements World {
+             return false;
+         }
+         // PaperSpigot end
+-        if (chunk.mustSave) {   // If chunk had previously been queued to save, must do save to avoid loss of that data
++        if (world.pandaSpigotConfig != null && world.pandaSpigotConfig.disableChunkSaving) {
++            save = false;
++        } else if (chunk.mustSave) {   // If chunk had previously been queued to save, must do save to avoid loss of that data
+             save = true;
+         }
+ 
