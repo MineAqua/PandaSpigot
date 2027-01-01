@@ -1,0 +1,450 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: J4im3x0 <36940599+J4im3x0@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 03:59:12 -0300
+Subject: [PATCH] Add in-memory dummy default world option
+
+
+diff --git a/src/main/java/com/hpfxd/pandaspigot/config/PandaSpigotConfig.java b/src/main/java/com/hpfxd/pandaspigot/config/PandaSpigotConfig.java
+index 9303563885451cdf7dd1de10eea16a08baa86c58..4e3f001a1d871bec259b405c6e87623cbba7a668 100644
+--- a/src/main/java/com/hpfxd/pandaspigot/config/PandaSpigotConfig.java
++++ b/src/main/java/com/hpfxd/pandaspigot/config/PandaSpigotConfig.java
+@@ -290,4 +290,13 @@ public class PandaSpigotConfig {
+         "Default: 2")
+     public int parallelWorldTickingThreads = 2;
+     // PandaSpigot end
++
++    // MASpigot start - dummy default world
++    @Comment("When enabled, the primary default world (level-name) runs purely in memory as\n" +
++        "an empty void world with keep-spawn-loaded forced off, no default Nether/End\n" +
++        "dimensions created, and zero disk I/O (no world folder, level.dat, region files,\n" +
++        "playerdata, or stats written). Ideal for minigame servers using ephemeral worlds.\n" +
++        "Default: false")
++    public boolean dummyDefaultWorld = false;
++    // MASpigot end
+ }
+diff --git a/src/main/java/net/minecraft/server/ChunkProviderServer.java b/src/main/java/net/minecraft/server/ChunkProviderServer.java
+index 26fb9384b4547bbb9e84b4f13b27a658db844894..e88b2856a7f2a3ed7cb652781c26850d6306db7e 100644
+--- a/src/main/java/net/minecraft/server/ChunkProviderServer.java
++++ b/src/main/java/net/minecraft/server/ChunkProviderServer.java
+@@ -371,7 +371,8 @@ public class ChunkProviderServer implements IChunkProvider {
+     }
+ 
+     public boolean unloadChunks() {
+-        boolean disableChunkSaving = this.world.pandaSpigotConfig != null && this.world.pandaSpigotConfig.disableChunkSaving;
++        boolean disableChunkSaving = (this.world.pandaSpigotConfig != null && this.world.pandaSpigotConfig.disableChunkSaving)
++            || this.world.getDataManager() instanceof MemoryWorldNBTStorage; // MASpigot - dummy default world
+         boolean saveOnUnload = !this.world.savingDisabled && !disableChunkSaving;
+         if (!this.world.savingDisabled || disableChunkSaving) {
+             // CraftBukkit start
+diff --git a/src/main/java/net/minecraft/server/EntityPlayer.java b/src/main/java/net/minecraft/server/EntityPlayer.java
+index 21aebdf5559814c3e4213f5bd69ae6e303f15ef5..4e2654dbe5a2f1207c020b56fc2397e3b88cf2fe 100644
+--- a/src/main/java/net/minecraft/server/EntityPlayer.java
++++ b/src/main/java/net/minecraft/server/EntityPlayer.java
+@@ -93,8 +93,10 @@ public class EntityPlayer extends EntityHuman implements ICrafting {
+         this.S = 0.0F;
+         this.setPositionRotation(blockposition, 0.0F, 0.0F);
+ 
+-        while (!worldserver.getCubes(this, this.getBoundingBox()).isEmpty() && this.locY < 255.0D) {
+-            this.setPosition(this.locX, this.locY + 1.0D, this.locZ);
++        if (!(worldserver.getDataManager() instanceof MemoryWorldNBTStorage) || worldserver.isLoaded(blockposition)) { // MASpigot - dummy default world: don't load dummy chunks on login
++            while (!worldserver.getCubes(this, this.getBoundingBox()).isEmpty() && this.locY < 255.0D) {
++                this.setPosition(this.locX, this.locY + 1.0D, this.locZ);
++            }
+         }
+ 
+         // CraftBukkit start
+@@ -127,6 +129,10 @@ public class EntityPlayer extends EntityHuman implements ICrafting {
+     public final BlockPosition getSpawnPoint(MinecraftServer minecraftserver, WorldServer worldserver) {
+         BlockPosition blockposition = worldserver.getSpawn();
+ 
++        if (worldserver.getDataManager() instanceof MemoryWorldNBTStorage) { // MASpigot - dummy default world: never load chunks to scatter spawn
++            return blockposition;
++        }
++
+         if (!worldserver.worldProvider.o() && worldserver.getWorldData().getGameType() != WorldSettings.EnumGamemode.ADVENTURE) {
+             int i = Math.max(5, minecraftserver.getSpawnProtection() - 6);
+             int j = MathHelper.floor(worldserver.getWorldBorder().b((double) blockposition.getX(), (double) blockposition.getZ()));
+diff --git a/src/main/java/net/minecraft/server/MemoryWorldNBTStorage.java b/src/main/java/net/minecraft/server/MemoryWorldNBTStorage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1cd8cd8c03097543feac8b7a35818fa2d73a071
+--- /dev/null
++++ b/src/main/java/net/minecraft/server/MemoryWorldNBTStorage.java
+@@ -0,0 +1,118 @@
++package net.minecraft.server;
++
++import org.bukkit.Location;
++import org.bukkit.generator.BlockPopulator;
++import org.bukkit.generator.ChunkGenerator;
++
++import java.io.File;
++import java.util.Collections;
++import java.util.List;
++import java.util.Random;
++import java.util.UUID;
++
++/**
++ * In-memory {@link WorldNBTStorage} implementation for {@code dummyDefaultWorld}.
++ * Keeps CraftBukkit casts ({@code (WorldNBTStorage) world.getDataManager()}) working
++ * while performing zero filesystem reads, writes, or directory creation.
++ */
++public class MemoryWorldNBTStorage extends WorldNBTStorage {
++
++    private static final String[] EMPTY_STRINGS = new String[0];
++
++    static final IChunkLoader NOOP_CHUNK_LOADER = new IChunkLoader() {
++        @Override
++        public Chunk a(World world, int x, int z) {
++            return null;
++        }
++
++        @Override
++        public void a(World world, Chunk chunk) {}
++
++        @Override
++        public void b(World world, Chunk chunk) {}
++
++        @Override
++        public void a() {}
++
++        @Override
++        public void b() {}
++    };
++
++    static final ChunkGenerator VOID_CHUNK_GENERATOR = new ChunkGenerator() {
++        @Override
++        public List<BlockPopulator> getDefaultPopulators(org.bukkit.World world) {
++            return Collections.emptyList();
++        }
++
++        @Override
++        public boolean canSpawn(org.bukkit.World world, int x, int z) {
++            return true;
++        }
++
++        @Override
++        public ChunkData generateChunkData(org.bukkit.World world, Random random, int x, int z, BiomeGrid biome) {
++            return createChunkData(world);
++        }
++
++        @Override
++        public Location getFixedSpawnLocation(org.bukkit.World world, Random random) {
++            return new Location(world, 0, 64, 0);
++        }
++    };
++
++    private final UUID memoryUuid = UUID.randomUUID();
++
++    public MemoryWorldNBTStorage(File container, String name) {
++        super(container, name);
++    }
++
++    @Override
++    public void checkSession() throws ExceptionWorldConflict {}
++
++    @Override
++    public IChunkLoader createChunkLoader(WorldProvider worldprovider) {
++        return NOOP_CHUNK_LOADER;
++    }
++
++    @Override
++    public WorldData getWorldData() {
++        return null;
++    }
++
++    @Override
++    public void saveWorldData(WorldData worlddata, NBTTagCompound nbttagcompound) {}
++
++    @Override
++    public void saveWorldData(WorldData worlddata) {}
++
++    @Override
++    public void save(EntityHuman entityhuman) {}
++
++    @Override
++    public NBTTagCompound load(EntityHuman entityhuman) {
++        return null;
++    }
++
++    @Override
++    public NBTTagCompound getPlayerData(String s) {
++        return null;
++    }
++
++    @Override
++    public String[] getSeenPlayers() {
++        return EMPTY_STRINGS;
++    }
++
++    @Override
++    public void a() {}
++
++    @Override
++    public File getDataFile(String s) {
++        return null;
++    }
++
++    @Override
++    public UUID getUUID() {
++        return this.memoryUuid;
++    }
++}
+diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
+index e4ac469ae7743fa1a314eddd70623d7e2397a4ea..7e403f6ead91e968d491165714fa82498c6f4ebc 100644
+--- a/src/main/java/net/minecraft/server/MinecraftServer.java
++++ b/src/main/java/net/minecraft/server/MinecraftServer.java
+@@ -211,7 +211,10 @@ public abstract class MinecraftServer extends IAsyncTaskHandlerReentrant<TickTas
+     }
+ 
+     protected void a(String s, String s1, long i, WorldType worldtype, String s2) {
+-        this.a(s);
++        boolean dummyDefaultWorld = com.hpfxd.pandaspigot.config.PandaSpigotConfig.get().dummyDefaultWorld; // MASpigot - dummy default world
++        if (!dummyDefaultWorld) {
++            this.a(s);
++        }
+         this.b("menu.loadingLevel");
+         this.worldServer = new WorldServer[3];
+         /* CraftBukkit start - Remove ticktime arrays and worldsettings
+@@ -245,6 +248,10 @@ public abstract class MinecraftServer extends IAsyncTaskHandlerReentrant<TickTas
+             WorldServer world;
+             byte dimension = 0;
+ 
++            if (dummyDefaultWorld && j > 0) { // MASpigot - dummy default world skips default nether/end
++                continue;
++            }
++
+             if (j == 1) {
+                 if (getAllowNether()) {
+                     dimension = -1;
+@@ -264,12 +271,22 @@ public abstract class MinecraftServer extends IAsyncTaskHandlerReentrant<TickTas
+             String worldType = org.bukkit.World.Environment.getEnvironment(dimension).toString().toLowerCase();
+             String name = (dimension == 0) ? s : s + "_" + worldType;
+ 
+-            org.bukkit.generator.ChunkGenerator gen = this.server.getGenerator(name);
+-            WorldSettings worldsettings = new WorldSettings(i, this.getGamemode(), this.getGenerateStructures(), this.isHardcore(), worldtype);
+-            worldsettings.setGeneratorSettings(s2);
++            org.bukkit.generator.ChunkGenerator gen;
++            WorldSettings worldsettings;
++            if (j == 0 && dummyDefaultWorld) { // MASpigot - dummy default world
++                gen = MemoryWorldNBTStorage.VOID_CHUNK_GENERATOR;
++                worldsettings = new WorldSettings(0L, this.getGamemode(), false, this.isHardcore(), WorldType.FLAT);
++                worldsettings.setGeneratorSettings("3;minecraft:air;1");
++            } else {
++                gen = this.server.getGenerator(name);
++                worldsettings = new WorldSettings(i, this.getGamemode(), this.getGenerateStructures(), this.isHardcore(), worldtype);
++                worldsettings.setGeneratorSettings(s2);
++            }
+ 
+             if (j == 0) {
+-                IDataManager idatamanager = new ServerNBTManager(server.getWorldContainer(), s1, true);
++                IDataManager idatamanager = dummyDefaultWorld
++                    ? new MemoryWorldNBTStorage(server.getWorldContainer(), s1)
++                    : new ServerNBTManager(server.getWorldContainer(), s1, true);
+                 WorldData worlddata = idatamanager.getWorldData();
+                 if (worlddata == null) {
+                     worlddata = new WorldData(worldsettings, s1);
+diff --git a/src/main/java/net/minecraft/server/PlayerList.java b/src/main/java/net/minecraft/server/PlayerList.java
+index c0846ae79ed91b68f64ea1f6115de55068dc4742..a31437907b81598c0baae9786158a1074ae5003d 100644
+--- a/src/main/java/net/minecraft/server/PlayerList.java
++++ b/src/main/java/net/minecraft/server/PlayerList.java
+@@ -1260,7 +1260,7 @@ public abstract class PlayerList {
+             File file = new File(this.server.getWorldServer(0).getDataManager().getDirectory(), "stats");
+             File file1 = new File(file, uuid.toString() + ".json");
+ 
+-            if (!file1.exists()) {
++            if (!com.hpfxd.pandaspigot.config.PandaSpigotConfig.get().dummyDefaultWorld && !file1.exists()) { // MASpigot - dummy default world
+                 File file2 = new File(file, entityhuman.getName() + ".json");
+ 
+                 if (file2.exists() && file2.isFile()) {
+diff --git a/src/main/java/net/minecraft/server/ServerStatisticManager.java b/src/main/java/net/minecraft/server/ServerStatisticManager.java
+index 22c2ffddf2398604ae00cf7b471a80ce1bb15af5..3a033a7d42f942e078571a836686d4ec38c965b4 100644
+--- a/src/main/java/net/minecraft/server/ServerStatisticManager.java
++++ b/src/main/java/net/minecraft/server/ServerStatisticManager.java
+@@ -42,6 +42,7 @@ public class ServerStatisticManager extends StatisticManager {
+     }
+ 
+     public void a() {
++        if (com.hpfxd.pandaspigot.config.PandaSpigotConfig.get() != null && com.hpfxd.pandaspigot.config.PandaSpigotConfig.get().dummyDefaultWorld) return; // MASpigot - dummy default world
+         if (this.d.isFile()) {
+             try {
+                 this.a.clear();
+@@ -56,7 +57,7 @@ public class ServerStatisticManager extends StatisticManager {
+     }
+ 
+     public void b() {
+-        if ( org.spigotmc.SpigotConfig.disableStatSaving ) return; // Spigot
++        if ( org.spigotmc.SpigotConfig.disableStatSaving || (com.hpfxd.pandaspigot.config.PandaSpigotConfig.get() != null && com.hpfxd.pandaspigot.config.PandaSpigotConfig.get().dummyDefaultWorld) ) return; // Spigot // MASpigot - dummy default world
+         try {
+             FileUtils.writeStringToFile(this.d, a(this.a));
+         } catch (IOException ioexception) {
+diff --git a/src/main/java/net/minecraft/server/World.java b/src/main/java/net/minecraft/server/World.java
+index b66cc1bacc665482cbd297138260b6a8f9df3883..f5d3fc0c98ee662d6face550d2e7e141e2f4be01 100644
+--- a/src/main/java/net/minecraft/server/World.java
++++ b/src/main/java/net/minecraft/server/World.java
+@@ -270,7 +270,7 @@ public abstract class World implements IBlockAccess {
+         }); 
+         this.getServer().addWorld(this.world); 
+         // CraftBukkit end
+-        this.keepSpawnInMemory = this.paperSpigotConfig.keepSpawnInMemory; // PaperSpigot
++        this.keepSpawnInMemory = !(idatamanager instanceof MemoryWorldNBTStorage) && this.paperSpigotConfig.keepSpawnInMemory; // PaperSpigot // MASpigot - dummy default world
+         timings = new co.aikar.timings.WorldTimingsHandler(this); // Spigot - code below can generate new world and access timings
+         // PandaSpigot start - Remove unused code
+         /*
+diff --git a/src/main/java/net/minecraft/server/WorldNBTStorage.java b/src/main/java/net/minecraft/server/WorldNBTStorage.java
+index ba13f3f20bb86f667178f51f4d3d1df63f5acf2d..420e4246fd8a2b9f557105b22c7035c62319e6ea 100644
+--- a/src/main/java/net/minecraft/server/WorldNBTStorage.java
++++ b/src/main/java/net/minecraft/server/WorldNBTStorage.java
+@@ -28,6 +28,13 @@ public class WorldNBTStorage implements IDataManager, IPlayerFileData {
+     private final String f;
+     private UUID uuid = null; // CraftBukkit
+ 
++    protected WorldNBTStorage(File file, String s) {
++        this.baseDir = new File(file, s);
++        this.playerDir = new File(this.baseDir, "playerdata");
++        this.dataDir = new File(this.baseDir, "data");
++        this.f = s;
++    }
++
+     public WorldNBTStorage(File file, String s, boolean flag) {
+         this.baseDir = new File(file, s);
+         this.baseDir.mkdirs();
+diff --git a/src/main/java/net/minecraft/server/WorldServer.java b/src/main/java/net/minecraft/server/WorldServer.java
+index 18a55984e9b214ef7c124e4d340c08e3096c0b45..d0171019e1957962696ea39b86a285aeb70adbfa 100644
+--- a/src/main/java/net/minecraft/server/WorldServer.java
++++ b/src/main/java/net/minecraft/server/WorldServer.java
+@@ -1138,7 +1138,7 @@ public class WorldServer extends World /*implements IAsyncTaskHandler*/ { // Pan
+                 iprogressupdate.c("Saving chunks");
+             }
+ 
+-            if (!this.pandaSpigotConfig.disableChunkSaving) { // PandaSpigot - Configurable chunk saving
++            if (!this.pandaSpigotConfig.disableChunkSaving && !(this.dataManager instanceof MemoryWorldNBTStorage)) { // PandaSpigot - Configurable chunk saving // MASpigot - dummy default world
+             this.chunkProvider.saveChunks(flag, iprogressupdate);
+             } // PandaSpigot
+             /* // PandaSpigot start - Disable Vanilla Chunk GC
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index ce9941f5dafe50d5906718f47caded50bf0ab028..82e40c05e03a9b19f7d4f67461a3141e7fc39201 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -1568,11 +1568,13 @@ public final class CraftServer implements Server {
+         String[] files = storage.getPlayerDir().list(new DatFileFilter());
+         Set<OfflinePlayer> players = new HashSet<OfflinePlayer>();
+ 
+-        for (String file : files) {
+-            try {
+-                players.add(getOfflinePlayer(UUID.fromString(file.substring(0, file.length() - 4))));
+-            } catch (IllegalArgumentException ex) {
+-                // Who knows what is in this directory, just ignore invalid files
++        if (files != null) {
++            for (String file : files) {
++                try {
++                    players.add(getOfflinePlayer(UUID.fromString(file.substring(0, file.length() - 4))));
++                } catch (IllegalArgumentException ex) {
++                    // Who knows what is in this directory, just ignore invalid files
++                }
+             }
+         }
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index 5014bbb41ad24e8d1aa5bdb58d2860279a4bd9fa..b4caf911d679d7d3294431c3fe563f44cb731449 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -208,7 +208,8 @@ public class CraftWorld implements World {
+             return false;
+         }
+         // PaperSpigot end
+-        if (world.pandaSpigotConfig != null && world.pandaSpigotConfig.disableChunkSaving) {
++        if ((world.pandaSpigotConfig != null && world.pandaSpigotConfig.disableChunkSaving)
++            || world.getDataManager() instanceof net.minecraft.server.MemoryWorldNBTStorage) {
+             save = false;
+         } else if (chunk.mustSave) {   // If chunk had previously been queued to save, must do save to avoid loss of that data
+             save = true;
+diff --git a/src/test/java/net/minecraft/server/DummyDefaultWorldTest.java b/src/test/java/net/minecraft/server/DummyDefaultWorldTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..86ed38ca114f2eae7daa010ba9b0f5c7f847a2fc
+--- /dev/null
++++ b/src/test/java/net/minecraft/server/DummyDefaultWorldTest.java
+@@ -0,0 +1,85 @@
++package net.minecraft.server;
++
++import com.hpfxd.pandaspigot.config.PandaSpigotConfig;
++import org.bukkit.support.AbstractTestingBase;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++
++import java.io.File;
++import java.util.UUID;
++
++import static org.junit.Assert.*;
++
++public class DummyDefaultWorldTest extends AbstractTestingBase {
++
++    @Rule
++    public TemporaryFolder tempFolder = new TemporaryFolder();
++
++    @Test
++    public void memoryWorldStorageNeverTouchesDiskAndSupportsPersistentCollection() throws Exception {
++        File container = tempFolder.newFolder("world-container");
++        MemoryWorldNBTStorage storage = new MemoryWorldNBTStorage(container, "world");
++
++        // Must stay compatible with CraftBukkit casts to WorldNBTStorage.
++        assertTrue(storage instanceof WorldNBTStorage);
++        assertEquals(new File(container, "world"), storage.getDirectory());
++        assertEquals(new File(new File(container, "world"), "playerdata"), storage.getPlayerDir());
++
++        // Exercise every storage hook that would normally create files/directories.
++        storage.checkSession();
++        assertNull(storage.getWorldData());
++        storage.saveWorldData(new WorldData(new WorldSettings(0L, WorldSettings.EnumGamemode.SURVIVAL, false, false, WorldType.FLAT), "world"));
++        storage.saveWorldData(new WorldData(new WorldSettings(0L, WorldSettings.EnumGamemode.SURVIVAL, false, false, WorldType.FLAT), "world"), new NBTTagCompound());
++        assertNull(storage.load(null));
++        storage.save(null);
++        assertNull(storage.getPlayerData(UUID.randomUUID().toString()));
++        assertEquals(0, storage.getSeenPlayers().length);
++        assertNull(storage.getDataFile("scoreboard"));
++        assertSame(storage, storage.getPlayerFileData());
++        storage.a();
++
++        UUID uuid = storage.getUUID();
++        assertNotNull(uuid);
++        assertEquals("UUID must stay stable across calls", uuid, storage.getUUID());
++
++        IChunkLoader loader = storage.createChunkLoader(WorldProvider.byDimension(0));
++        assertNotNull(loader);
++        assertFalse("Must not use ChunkRegionLoader", loader instanceof ChunkRegionLoader);
++        assertNull(loader.a(null, 0, 0));
++        loader.a(null, null);
++        loader.b(null, null);
++        loader.a();
++        loader.b();
++
++        // PersistentCollection must operate purely in memory when getDataFile returns null.
++        PersistentCollection collection = new PersistentCollection(storage);
++        assertEquals(0, collection.a("map"));
++        assertEquals(1, collection.a("map"));
++        PersistentScoreboard scoreboard = new PersistentScoreboard();
++        scoreboard.c();
++        collection.a("scoreboard", scoreboard);
++        collection.a();
++
++        assertFalse("Dummy world folder must never be created on disk", storage.getDirectory().exists());
++        assertEquals("World container must remain empty", 0, container.list().length);
++    }
++
++    @Test
++    public void serverStatisticManagerSkipsDiskIoWhenDummyDefaultWorldEnabled() throws Exception {
++        File configFile = tempFolder.newFile("pandaspigot.yml");
++        PandaSpigotConfig.init(configFile);
++        boolean previous = PandaSpigotConfig.get().dummyDefaultWorld;
++        try {
++            PandaSpigotConfig.get().dummyDefaultWorld = true;
++            File statsFile = new File(new File(tempFolder.getRoot(), "world/stats"), UUID.randomUUID() + ".json");
++            ServerStatisticManager manager = new ServerStatisticManager(null, statsFile);
++            manager.a();
++            manager.b();
++            assertFalse("stats file must not be written when dummyDefaultWorld is enabled", statsFile.exists());
++            assertFalse("world directory must not be created by stats", statsFile.getParentFile().getParentFile().exists());
++        } finally {
++            PandaSpigotConfig.get().dummyDefaultWorld = previous;
++        }
++    }
++}
